@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Mapa de Confianzas</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; }
+    .topbar{
+      display:flex; gap:12px; align-items:center;
+      padding:10px 12px; border-bottom:1px solid #ddd; flex-wrap:wrap;
+      background:#fff;
+    }
+    input, select, button { padding:6px 8px; }
+    .pill { padding:6px 8px; border:1px solid #ddd; border-radius:10px; background:#fafafa; }
+    .legend { padding:6px 12px; font-size:14px; border-bottom:1px solid #eee; background:#fff; }
+    .dot { font-weight:bold; }
+
+    .main { display:flex; height: calc(100vh - 92px); }
+    #mynetwork { flex:1; background:#fff; border-right:1px solid #eee; }
+    .sidepanel { width:360px; max-width:40vw; padding:12px; background:#fafafa; overflow:auto; }
+    .card { background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:10px; margin-bottom:12px; }
+    .card h3 { margin:0 0 8px 0; font-size:14px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { border:1px solid #e5e7eb; padding:8px; vertical-align:top; }
+    th { background:#f3f4f6; text-align:left; }
+    .muted { color:#6b7280; font-size:12px; }
+    .tag { display:inline-block; padding:2px 8px; border-radius:999px; border:1px solid #ddd; background:#fff; font-size:12px; margin-left:6px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <strong>Mapa de Confianzas</strong>
+
+    <span class="pill">Host:
+      <input id="hostFilter" list="hostsList" placeholder="escribe un host..." size="28" autocomplete="off">
+      <datalist id="hostsList"></datalist>
+    </span>
+
+    <span class="pill">Sentido:
+      <select id="sentidoFilter">
+        <option value="">Todos</option>
+        <option value="ENTRANTE">ENTRANTE</option>
+        <option value="SALIENTE">SALIENTE</option>
+      </select>
+    </span>
+
+    <span class="pill">Entorno:
+      <select id="entornoFilter">
+        <option value="">Todos</option>
+      </select>
+    </span>
+
+    <button id="applyBtn">Aplicar</button>
+    <button id="resetBtn">Reset</button>
+    <button id="exportBtn">Exportar PNG</button>
+
+    <span id="stats"></span>
+  </div>
+
+  <div class="legend">
+    <b>Leyenda:</b>
+    <span class="dot" style="color:#ef4444;">⬤</span> ENTRANTE
+    &nbsp;|&nbsp;
+    <span class="dot" style="color:#22c55e;">⬤</span> SALIENTE
+    &nbsp;|&nbsp;
+    <span class="dot" style="color:#3b82f6;">⬤</span> Producción
+    &nbsp;|&nbsp;
+    <span class="dot" style="color:#f59e0b;">⬤</span> Contingencia
+    &nbsp;|&nbsp;
+    <span class="dot" style="color:#10b981;">⬤</span> Desarrollo
+    &nbsp;|&nbsp;
+    <span class="dot" style="color:#9ca3af;">⬤</span> Sin entorno
+    <span style="margin-left:14px; color:#555;">
+      (Usuarios en flechas: solo al filtrar por Host)
+    </span>
+  </div>
+
+  <div class="main">
+    <div id="mynetwork"></div>
+
+    <div class="sidepanel">
+      <div class="card">
+        <h3>Servidor seleccionado <span class="tag" id="focusTag">Ninguno</span></h3>
+        <div class="muted" id="focusInfo">Escribe un host y presiona “Aplicar” para ver la tabla.</div>
+      </div>
+
+      <div class="card">
+        <h3>Usuarios conectados (Entrada / Salida)</h3>
+        <table>
+          <thead>
+            <tr><th>ENTRADA</th><th>SALIDA</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td id="entradaCell" class="muted">—</td>
+              <td id="salidaCell" class="muted">—</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="muted" style="margin-top:8px;">
+          Formato: <b>IP:USUARIO</b> (únicos). Si no hay IP, se muestra “n/a”.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let rawNodes = [];
+    let rawEdges = [];
+    let network = null;
+
+    function nodeColor(entorno) {
+      const e = (entorno || "").toLowerCase();
+      if (e.includes("prod")) return "#3b82f6";
+      if (e.includes("cont")) return "#f59e0b";
+      if (e.includes("desa")) return "#10b981";
+      return "#9ca3af";
+    }
+
+    function edgeColor(sentido) {
+      const s = (sentido || "").toUpperCase();
+      if (s.includes("ENTRANTE")) return "#ef4444";
+      if (s.includes("SALIENTE")) return "#22c55e";
+      return "#111827";
+    }
+
+    function tooltipEdge(e) {
+      return `
+Confianza
+Origen: ${e.from} (${e.ip_origen})
+User origen: ${e.user_origen}
+Destino: ${e.to} (${e.ip_destino})
+User destino: ${e.user_destino}
+Sentido: ${e.sentido}
+Entorno: ${e.entorno}
+      `.trim();
+    }
+
+    function tooltipNode(n) {
+      return `Host: ${n.label}\nIP: ${n.ip}\nEntorno: ${n.entorno}`;
+    }
+
+    function populateEntornos() {
+      const set = new Set(rawNodes.map(n => n.entorno).filter(x => x && x !== "n/a"));
+      const sel = document.getElementById("entornoFilter");
+      sel.innerHTML = '<option value="">Todos</option>';
+      [...set].sort().forEach(v => {
+        const opt = document.createElement("option");
+        opt.value = v;
+        opt.textContent = v;
+        sel.appendChild(opt);
+      });
+    }
+
+    // ✅ Dropdown limpio: SOLO hosts del inventario (col A)
+    function populateHosts() {
+      const dl = document.getElementById("hostsList");
+      dl.innerHTML = "";
+
+      const hosts = rawNodes
+        .filter(n => n.is_inventory)                 // SOLO inventario
+        .map(n => (n.id || "").toLowerCase())
+        .filter(Boolean);
+
+      const unique = [...new Set(hosts)].sort();
+      unique.forEach(h => {
+        const opt = document.createElement("option");
+        opt.value = h;
+        dl.appendChild(opt);
+      });
+    }
+
+    function fmt(ip, user) {
+      const ip2 = (ip && ip !== "n/a") ? ip : "n/a";
+      const u2 = (user && user !== "n/a") ? user : "n/a";
+      return `${ip2}:${u2}`;
+    }
+
+    function updateSideTable(hostFocus, edgesFiltered) {
+      const tag = document.getElementById("focusTag");
+      const info = document.getElementById("focusInfo");
+      const entradaCell = document.getElementById("entradaCell");
+      const salidaCell = document.getElementById("salidaCell");
+
+      if (!hostFocus) {
+        tag.textContent = "Ninguno";
+        info.textContent = "Escribe un host y presiona “Aplicar” para ver la tabla.";
+        entradaCell.textContent = "—";
+        salidaCell.textContent = "—";
+        entradaCell.className = "muted";
+        salidaCell.className = "muted";
+        return;
+      }
+
+      tag.textContent = hostFocus;
+      info.textContent = `Usuarios únicos conectados hacia y desde ${hostFocus}`;
+
+      const entrada = new Set();
+      const salida = new Set();
+      const hf = hostFocus.toLowerCase();
+
+      edgesFiltered.forEach(e => {
+        const from = (e.from || "").toLowerCase();
+        const to = (e.to || "").toLowerCase();
+
+        if (to === hf) entrada.add(fmt(e.ip_origen, e.user_origen));
+        if (from === hf) salida.add(fmt(e.ip_destino, e.user_destino));
+      });
+
+      const entArr = [...entrada].sort();
+      const salArr = [...salida].sort();
+
+      entradaCell.className = "";
+      salidaCell.className = "";
+
+      entradaCell.innerHTML = entArr.length
+        ? entArr.map(x => `<div>${x}</div>`).join("")
+        : "<span class='muted'>Sin entradas</span>";
+
+      salidaCell.innerHTML = salArr.length
+        ? salArr.map(x => `<div>${x}</div>`).join("")
+        : "<span class='muted'>Sin salidas</span>";
+    }
+
+    function draw(nodes, edges) {
+      const container = document.getElementById("mynetwork");
+      const hostFocusRaw = document.getElementById("hostFilter").value.trim().toLowerCase();
+
+      const visNodes = new vis.DataSet(nodes.map(n => {
+        const isFocus = hostFocusRaw && n.id.toLowerCase() === hostFocusRaw;
+        return {
+          id: n.id,
+          label: `${n.label}\n(${n.ip})`,
+          title: tooltipNode(n),
+          color: nodeColor(n.entorno),
+          size: isFocus ? 38 : 18,
+          borderWidth: isFocus ? 4 : 1
+        };
+      }));
+
+      const visEdges = new vis.DataSet(edges.map(e => {
+        let label = "";
+        if (hostFocusRaw) {
+          const fromIsFocus = (e.from || "").toLowerCase() === hostFocusRaw;
+          const toIsFocus   = (e.to || "").toLowerCase() === hostFocusRaw;
+          if (toIsFocus) label = e.user_origen || "";
+          else if (fromIsFocus) label = e.user_destino || "";
+        }
+
+        return {
+          from: e.from,
+          to: e.to,
+          arrows: "to",
+          title: tooltipEdge(e),
+          label: label,
+          font: { align: "top", size: 11, strokeWidth: 3, strokeColor: "#ffffff" },
+          color: { color: edgeColor(e.sentido) },
+          width: 2,
+          smooth: { type: "curvedCW", roundness: 0.25 }
+        };
+      }));
+
+      const data = { nodes: visNodes, edges: visEdges };
+
+      const options = {
+        physics: {
+          enabled: true,
+          stabilization: { iterations: 800 },
+          barnesHut: {
+            gravitationalConstant: -9000,
+            springLength: 220,
+            springConstant: 0.02,
+            damping: 0.35,
+            avoidOverlap: 1
+          }
+        },
+        interaction: { hover: true, tooltipDelay: 80 }
+      };
+
+      network = new vis.Network(container, data, options);
+
+      network.once("stabilizationIterationsDone", function () {
+        if (hostFocusRaw) network.focus(hostFocusRaw, { scale: 1.2, animation: { duration: 600 } });
+        setTimeout(() => network.setOptions({ physics: false }), 300);
+      });
+    }
+
+    function applyFilters() {
+      const host = document.getElementById("hostFilter").value.trim().toLowerCase();
+      const sentido = document.getElementById("sentidoFilter").value.trim().toUpperCase();
+      const entorno = document.getElementById("entornoFilter").value.trim();
+
+      let edges = rawEdges;
+      if (sentido) edges = edges.filter(e => (e.sentido || "").toUpperCase().includes(sentido));
+      if (entorno) edges = edges.filter(e => e.entorno === entorno);
+
+      // Si no hay host, no dibujamos todo (rápido)
+      if (!host) {
+        draw([], []);
+        document.getElementById("stats").textContent =
+          `Nodos: ${rawNodes.length} | Relaciones: ${rawEdges.length} (escribe un host para visualizar)`;
+        updateSideTable("", []);
+        return;
+      }
+
+      edges = edges.filter(e =>
+        (e.from || "").toLowerCase() === host ||
+        (e.to || "").toLowerCase() === host
+      );
+
+      const used = new Set();
+      edges.forEach(e => { used.add(e.from); used.add(e.to); });
+
+      const nodes = rawNodes.filter(n => used.has(n.id));
+
+      draw(nodes, edges);
+
+      document.getElementById("stats").textContent =
+        `Nodos: ${nodes.length} | Relaciones: ${edges.length}`;
+
+      updateSideTable(host, edges);
+    }
+
+    function resetFilters() {
+      document.getElementById("hostFilter").value = "";
+      document.getElementById("sentidoFilter").value = "";
+      document.getElementById("entornoFilter").value = "";
+
+      draw([], []);
+      document.getElementById("stats").textContent =
+        `Nodos: ${rawNodes.length} | Relaciones: ${rawEdges.length} (escribe un host para visualizar)`;
+
+      updateSideTable("", []);
+    }
+
+    async function init() {
+      const res = await fetch("/api/graph");
+      const payload = await res.json();
+
+      rawNodes = payload.nodes;
+      rawEdges = payload.edges;
+
+      populateEntornos();
+      populateHosts();
+
+      draw([], []);
+      document.getElementById("stats").textContent =
+        `Nodos: ${rawNodes.length} | Relaciones: ${rawEdges.length} (escribe un host para visualizar)`;
+
+      document.getElementById("applyBtn").addEventListener("click", applyFilters);
+      document.getElementById("resetBtn").addEventListener("click", resetFilters);
+
+      document.getElementById("hostFilter").addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") applyFilters();
+      });
+
+      document.getElementById("exportBtn").addEventListener("click", () => {
+        if (!network) return;
+        const canvas = network.canvas.frame.canvas;
+        const dataURL = canvas.toDataURL("image/png");
+        const a = document.createElement("a");
+        a.href = dataURL;
+        a.download = "mapa_confianzas.png";
+        a.click();
+      });
+
+      updateSideTable("", []);
+    }
+
+    init();
+  </script>
+</body>
+</html>
